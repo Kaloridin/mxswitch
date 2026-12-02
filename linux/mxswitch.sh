@@ -29,7 +29,11 @@ FEAT_CHANGE_HOST_HI=0x18
 FEAT_CHANGE_HOST_LO=0x14
 DEVICE_INDICES=(255 1 2 3 4 5 6)
 REPORT_IDS=(0x11 0x10)   # long, short
-READ_TIMEOUT=0.2
+READ_TIMEOUT=0.2         # seconds to wait for any one report
+REPLY_WINDOW_US=500000   # total time hidpp_call waits for its reply
+MAX_READS=64             # reports hidpp_call reads before giving up
+SWITCH_ATTEMPTS=4
+SWITCH_SETTLE=0.25       # seconds between setCurrentHost and the check
 
 CONFIG_CHANNEL_A=1
 CONFIG_CHANNEL_B=2
@@ -175,9 +179,12 @@ hidpp_call() {
         || return 1
     hidpp_write "$fd" "$hex" || return 1
 
-    # Replies share the pipe with unsolicited notifications, so read a few.
-    local try reply verdict
-    for (( try=0; try<3; try++ )); do
+    # Replies share the node with notifications and, over Bluetooth, with the
+    # mouse's own movement reports, so a moving mouse can queue many reports
+    # ahead of the reply. Keep reading until the reply window closes.
+    local try reply verdict end=0
+    [ -n "${EPOCHREALTIME:-}" ] && end=$(( ${EPOCHREALTIME//[!0-9]/} + REPLY_WINDOW_US ))
+    for (( try=0; try<MAX_READS; try++ )); do
         reply=$(timeout "$READ_TIMEOUT" dd bs=64 count=1 status=none <&"$fd" \
                 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
         [ -n "$reply" ] || return 1
@@ -185,8 +192,9 @@ hidpp_call() {
         case "$verdict" in
             match) printf '%s' "$reply"; return 0 ;;
             error) return 1 ;;
-            *) continue ;;                # too short or a notification
         esac
+        # too short, a notification or an input report
+        [ "$end" -gt 0 ] && [ "${EPOCHREALTIME//[!0-9]/}" -gt "$end" ] && return 1
     done
     return 1
 }
@@ -363,6 +371,28 @@ host_info() {
     local fd=$1 rid=$2 didx=$3 fidx=$4 reply
     reply=$(hidpp_call "$fd" "$rid" "$didx" "$fidx" 0) || return 1
     printf '%d %d' "$(( 0x$(byte "$reply" 4) ))" "$(( 0x$(byte "$reply" 5) ))"
+}
+
+# switch_device <fd> <report_id> <dev_idx> <feature_idx> <target0>
+# setCurrentHost never replies, and a write that returns cleanly proves only
+# that the kernel took the buffer, not that the device acted on it. So verify
+# by absence: after the switch the device should stop answering. If it still
+# answers getHostInfo with the old channel, the frame did not land; resend.
+switch_device() {
+    local fd=$1 rid=$2 didx=$3 fidx=$4 target=$5 attempt hosts
+    hosts=$(host_info "$fd" "$rid" "$didx" "$fidx") &&
+        [ "${hosts#* }" -eq "$target" ] && return 0
+    for (( attempt=1; attempt<=SWITCH_ATTEMPTS; attempt++ )); do
+        [ "${VERBOSE:-0}" -eq 1 ] && echo "switch attempt $attempt" >&2
+        if hidpp_send "$fd" "$rid" "$didx" "$fidx" 1 "$target"; then
+            sleep "$SWITCH_SETTLE"
+            hosts=$(host_info "$fd" "$rid" "$didx" "$fidx") || return 0   # gone
+            [ "${hosts#* }" -eq "$target" ] && return 0
+            [ "${VERBOSE:-0}" -eq 1 ] && echo "device still responding, retrying" >&2
+        fi
+        sleep 0.2
+    done
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -574,11 +604,12 @@ main() {
             local frame; frame=$(hidpp_build_frame "${DEV_RIDS[$i]}" \
                 "${DEV_DIDX[$i]}" "${DEV_FIDX[$i]}" 1 "$target")
             echo "${DEV_NAMES[$i]}: switch to channel $channel -> $frame"
-        elif hidpp_send "${DEV_FDS[$i]}" "${DEV_RIDS[$i]}" \
-                        "${DEV_DIDX[$i]}" "${DEV_FIDX[$i]}" 1 "$target"; then
+        elif switch_device "${DEV_FDS[$i]}" "${DEV_RIDS[$i]}" \
+                           "${DEV_DIDX[$i]}" "${DEV_FIDX[$i]}" "$target"; then
             echo "  ${DEV_NAMES[$i]}: command sent"
         else
-            echo "  ${DEV_NAMES[$i]}: failed" >&2
+            echo "  ${DEV_NAMES[$i]}: the device did not leave this host." \
+                 "It may be asleep, or the target channel may be unpaired." >&2
             failures=$(( failures + 1 ))
         fi
     done

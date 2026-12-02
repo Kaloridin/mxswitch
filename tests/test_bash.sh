@@ -173,5 +173,26 @@ hidpp_call() {
 }
 check 'firmware queries main entity after bootloader' '12.34.BABCD' "$(firmware_version 0 17 255)"
 
+# --- switch_device: verify by absence, resend while the device stays --------
+# The stub device stays on channel 0 until it has received `leave_after` sends,
+# then stops answering.
+sleep() { :; }
+hidpp_send() { sends=$(( sends + 1 )); }
+host_info() {
+    [ "$sends" -lt "$leave_after" ] || return 1
+    printf '3 %d' "$start"
+}
+switch_case() { # switch_case <description> <start> <leave_after> <want_rc> <want_sends>
+    sends=0 start=$2 leave_after=$3
+    switch_device 0 17 255 9 1; local rc=$?
+    check "$1: result" "$4" "$rc"
+    check "$1: sends" "$5" "$sends"
+}
+switch_case 'already on target' 1 99 0 0
+switch_case 'leaves on first send' 0 1 0 1
+switch_case 'leaves on third send' 0 3 0 3
+switch_case 'never leaves' 0 99 1 "$SWITCH_ATTEMPTS"
+unset -f sleep
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
